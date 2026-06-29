@@ -20,7 +20,6 @@ use sha2::Digest;
 use sha2::Sha256;
 use std::io;
 use std::io::ErrorKind;
-use std::net::SocketAddr;
 use std::path::Path;
 use std::path::PathBuf;
 use time::OffsetDateTime;
@@ -60,7 +59,7 @@ pub struct AppServerWebsocketAuthArgs {
     #[arg(long = "ws-max-clock-skew-seconds", value_name = "SECONDS")]
     pub ws_max_clock_skew_seconds: Option<u64>,
 
-    /// Accept websocket clients without the generated query token.
+    /// Disable enforcement of the generated websocket query token.
     ///
     /// A token is still generated and printed. Missing or incorrect tokens are
     /// accepted with a warning for each connection.
@@ -99,18 +98,16 @@ pub enum AppServerWebsocketCapabilityTokenSource {
     TokenSha256 { token_sha256: [u8; 32] },
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct WebsocketAuthPolicy {
+    generated_query_token: String,
+    generated_query_token_sha256: [u8; 32],
+    enforce_generated_query_token: bool,
     pub(crate) mode: Option<WebsocketAuthMode>,
 }
 
 #[derive(Clone)]
 pub(crate) enum WebsocketAuthMode {
-    GeneratedQuery {
-        token: String,
-        token_sha256: [u8; 32],
-        enforce: bool,
-    },
     Capability {
         token_sha256: [u8; 32],
     },
@@ -255,6 +252,8 @@ impl AppServerWebsocketAuthArgs {
 pub fn policy_from_settings(
     settings: &AppServerWebsocketAuthSettings,
 ) -> io::Result<WebsocketAuthPolicy> {
+    let generated_query_token = generate_query_token()?;
+    let generated_query_token_sha256 = sha256_digest(generated_query_token.as_bytes());
     let mode = match settings.config.as_ref() {
         Some(AppServerWebsocketAuthConfig::CapabilityToken { source }) => match source {
             AppServerWebsocketCapabilityTokenSource::TokenFile { token_file } => {
@@ -290,24 +289,16 @@ pub fn policy_from_settings(
                 max_clock_skew_seconds,
             })
         }
-        None => {
-            let token = generate_query_token()?;
-            Some(WebsocketAuthMode::GeneratedQuery {
-                token_sha256: sha256_digest(token.as_bytes()),
-                token,
-                enforce: !settings.no_token_check,
-            })
-        }
+        None => None,
     };
+    let enforce_generated_query_token = mode.is_none() && !settings.no_token_check;
 
-    Ok(WebsocketAuthPolicy { mode })
-}
-
-pub(crate) fn is_unauthenticated_non_loopback_listener(
-    bind_address: SocketAddr,
-    policy: &WebsocketAuthPolicy,
-) -> bool {
-    !bind_address.ip().is_loopback() && policy.mode.is_none()
+    Ok(WebsocketAuthPolicy {
+        generated_query_token,
+        generated_query_token_sha256,
+        enforce_generated_query_token,
+        mode,
+    })
 }
 
 pub(crate) fn authorize_upgrade(
@@ -315,19 +306,11 @@ pub(crate) fn authorize_upgrade(
     headers: &HeaderMap,
     policy: &WebsocketAuthPolicy,
 ) -> Result<WebsocketAuthorization, WebsocketAuthError> {
-    let Some(mode) = policy.mode.as_ref() else {
-        return Ok(WebsocketAuthorization::Authorized);
-    };
-
-    match mode {
-        WebsocketAuthMode::GeneratedQuery {
-            token_sha256,
-            enforce,
-            ..
-        } => {
+    match policy.mode.as_ref() {
+        None => {
             let query_token = match query_token_from_uri(uri) {
                 Ok(query_token) => query_token,
-                Err(reason) if !enforce => {
+                Err(reason) if !policy.enforce_generated_query_token => {
                     return Ok(WebsocketAuthorization::AllowedWithoutValidGeneratedToken {
                         reason,
                     });
@@ -336,7 +319,12 @@ pub(crate) fn authorize_upgrade(
             };
             let token_matches = query_token
                 .as_deref()
-                .map(|token| constant_time_eq_32(token_sha256, &sha256_digest(token.as_bytes())))
+                .map(|token| {
+                    constant_time_eq_32(
+                        &policy.generated_query_token_sha256,
+                        &sha256_digest(token.as_bytes()),
+                    )
+                })
                 .unwrap_or(false);
             if token_matches {
                 return Ok(WebsocketAuthorization::Authorized);
@@ -346,13 +334,13 @@ pub(crate) fn authorize_upgrade(
             } else {
                 "missing generated websocket query token"
             };
-            if *enforce {
+            if policy.enforce_generated_query_token {
                 Err(unauthorized(reason))
             } else {
                 Ok(WebsocketAuthorization::AllowedWithoutValidGeneratedToken { reason })
             }
         }
-        WebsocketAuthMode::Capability { token_sha256 } => {
+        Some(WebsocketAuthMode::Capability { token_sha256 }) => {
             let token = bearer_token_from_headers(headers)?;
             let actual_sha256 = sha256_digest(token.as_bytes());
             if constant_time_eq_32(token_sha256, &actual_sha256) {
@@ -361,12 +349,12 @@ pub(crate) fn authorize_upgrade(
                 Err(unauthorized("invalid websocket bearer token"))
             }
         }
-        WebsocketAuthMode::SignedBearer {
+        Some(WebsocketAuthMode::SignedBearer {
             shared_secret,
             issuer,
             audience,
             max_clock_skew_seconds,
-        } => {
+        }) => {
             let token = bearer_token_from_headers(headers)?;
             verify_signed_bearer_token(
                 token,
@@ -381,12 +369,8 @@ pub(crate) fn authorize_upgrade(
 }
 
 impl WebsocketAuthPolicy {
-    pub(crate) fn generated_query_token(&self) -> Option<&str> {
-        match self.mode.as_ref() {
-            Some(WebsocketAuthMode::GeneratedQuery { token, .. }) => Some(token),
-            Some(WebsocketAuthMode::Capability { .. } | WebsocketAuthMode::SignedBearer { .. })
-            | None => None,
-        }
+    pub(crate) fn generated_query_token(&self) -> &str {
+        &self.generated_query_token
     }
 }
 
@@ -594,27 +578,6 @@ mod tests {
     }
 
     #[test]
-    fn detects_unauthenticated_non_loopback_listener() {
-        let policy = WebsocketAuthPolicy::default();
-        assert!(is_unauthenticated_non_loopback_listener(
-            "0.0.0.0:8765".parse().unwrap(),
-            &policy,
-        ));
-        assert!(!is_unauthenticated_non_loopback_listener(
-            "127.0.0.1:8765".parse().unwrap(),
-            &policy,
-        ));
-        assert!(!is_unauthenticated_non_loopback_listener(
-            "0.0.0.0:8765".parse().unwrap(),
-            &WebsocketAuthPolicy {
-                mode: Some(WebsocketAuthMode::Capability {
-                    token_sha256: [0u8; 32],
-                }),
-            },
-        ));
-    }
-
-    #[test]
     fn capability_token_args_require_token_file_or_hash() {
         let err = AppServerWebsocketAuthArgs {
             ws_auth: Some(WebsocketAuthCliMode::CapabilityToken),
@@ -694,6 +657,7 @@ mod tests {
             no_token_check: false,
         };
         let policy = policy_from_settings(&settings).expect("hash policy should build");
+        assert_eq!(policy.generated_query_token().len(), 43);
         let uri = Uri::from_static("/");
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -717,9 +681,7 @@ mod tests {
     fn generated_query_token_is_required_by_default() {
         let policy = policy_from_settings(&AppServerWebsocketAuthSettings::default())
             .expect("generated token policy should build");
-        let token = policy
-            .generated_query_token()
-            .expect("generated policy should expose its token");
+        let token = policy.generated_query_token();
         assert_eq!(token.len(), 43);
 
         let valid_uri: Uri = format!("/?token={token}").parse().expect("valid token URI");

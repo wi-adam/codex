@@ -4,7 +4,6 @@ use super::TransportEvent;
 use super::auth::WebsocketAuthPolicy;
 use super::auth::WebsocketAuthorization;
 use super::auth::authorize_upgrade;
-use super::auth::is_unauthenticated_non_loopback_listener;
 use super::forward_incoming_message;
 use super::next_connection_id;
 use super::serialize_outgoing_message;
@@ -56,10 +55,7 @@ fn colorize(text: &str, style: Style) -> String {
 }
 
 fn websocket_listen_url(addr: SocketAddr, auth_policy: &WebsocketAuthPolicy) -> String {
-    match auth_policy.generated_query_token() {
-        Some(token) => format!("ws://{addr}/?token={token}"),
-        None => format!("ws://{addr}"),
-    }
+    format!("ws://{addr}/?token={}", auth_policy.generated_query_token())
 }
 
 fn websocket_startup_banner(addr: SocketAddr, auth_policy: &WebsocketAuthPolicy) -> String {
@@ -156,14 +152,6 @@ pub async fn start_websocket_acceptor(
     shutdown_token: CancellationToken,
     auth_policy: WebsocketAuthPolicy,
 ) -> IoResult<JoinHandle<()>> {
-    if is_unauthenticated_non_loopback_listener(bind_address, &auth_policy) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!(
-                "refusing to start non-loopback websocket listener {bind_address} without auth; configure `--ws-auth capability-token` or `--ws-auth signed-bearer-token`"
-            ),
-        ));
-    }
     let listener = TcpListener::bind(bind_address).await?;
     let local_addr = listener.local_addr()?;
     print_websocket_startup_banner(local_addr, &auth_policy);

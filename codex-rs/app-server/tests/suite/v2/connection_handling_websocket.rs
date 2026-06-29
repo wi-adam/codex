@@ -236,8 +236,14 @@ async fn websocket_transport_rejects_missing_and_invalid_capability_tokens() -> 
         token_file.display().to_string(),
     ];
 
-    let (mut process, bind_addr) =
-        spawn_websocket_server_with_args(codex_home.path(), "ws://0.0.0.0:0", &auth_args).await?;
+    let (mut process, bind_addr, generated_query_token) =
+        spawn_websocket_server_with_generated_token(
+            codex_home.path(),
+            "ws://0.0.0.0:0",
+            &auth_args,
+        )
+        .await?;
+    assert_eq!(generated_query_token.len(), 43);
 
     assert_websocket_connect_rejected(bind_addr, /*bearer_token*/ None).await?;
     assert_websocket_connect_rejected(bind_addr, Some("wrong-token")).await?;
@@ -461,17 +467,14 @@ async fn spawn_websocket_server_with_generated_token(
     listen_url: &str,
     extra_args: &[String],
 ) -> Result<(Child, SocketAddr, String)> {
-    let (process, bind_addr, token) =
-        spawn_websocket_server_and_read_generated_token(codex_home, listen_url, extra_args).await?;
-    let token = token.context("websocket app-server did not print a generated query token")?;
-    Ok((process, bind_addr, token))
+    spawn_websocket_server_and_read_generated_token(codex_home, listen_url, extra_args).await
 }
 
 async fn spawn_websocket_server_and_read_generated_token(
     codex_home: &Path,
     listen_url: &str,
     extra_args: &[String],
-) -> Result<(Child, SocketAddr, Option<String>)> {
+) -> Result<(Child, SocketAddr, String)> {
     let program = codex_utils_cargo_bin::cargo_bin("codex-app-server")
         .context("should find app-server binary")?;
     let mut cmd = Command::new(program);
@@ -539,9 +542,12 @@ async fn spawn_websocket_server_and_read_generated_token(
         let Some(bind_addr) = socket_addrs.first().copied() else {
             continue;
         };
-        let generated_token = url
+        let Some(generated_token) = url
             .query_pairs()
-            .find_map(|(key, value)| (key == "token").then(|| value.into_owned()));
+            .find_map(|(key, value)| (key == "token").then(|| value.into_owned()))
+        else {
+            continue;
+        };
         break (bind_addr, generated_token);
     };
 

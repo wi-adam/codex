@@ -1,6 +1,6 @@
 ---
 source: app-server-transport/src/transport/websocket_tests.rs
-assertion_line: 15
+assertion_line: 13
 expression: banner
 ---
 codex app-server (WebSockets)
