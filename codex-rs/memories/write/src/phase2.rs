@@ -322,17 +322,23 @@ mod agent {
             .disable(Feature::SkillMcpDependencyInstall);
 
         // Sandbox policy
-        let writable_roots = vec![root];
-        // The consolidation agent only needs local memory-root write access and no network.
-        let consolidation_sandbox_policy = SandboxPolicy::WorkspaceWrite {
-            writable_roots,
-            network_access: false,
-            exclude_tmpdir_env_var: true,
-            exclude_slash_tmp: true,
+        let consolidation_sandbox_policy = match config.legacy_sandbox_policy() {
+            SandboxPolicy::DangerFullAccess => SandboxPolicy::DangerFullAccess,
+            SandboxPolicy::ExternalSandbox { network_access } => {
+                SandboxPolicy::ExternalSandbox { network_access }
+            }
+            SandboxPolicy::ReadOnly { .. } | SandboxPolicy::WorkspaceWrite { .. } => {
+                // The consolidation agent only needs local memory-root write access and no network.
+                SandboxPolicy::WorkspaceWrite {
+                    writable_roots: vec![root],
+                    network_access: false,
+                    exclude_tmpdir_env_var: true,
+                    exclude_slash_tmp: true,
+                }
+            }
         };
         agent_config
-            .permissions
-            .set_legacy_sandbox_policy(consolidation_sandbox_policy, agent_config.cwd.as_path())
+            .set_legacy_sandbox_policy(consolidation_sandbox_policy)
             .ok()?;
 
         agent_config.model = Some(
@@ -516,6 +522,10 @@ mod agent {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "phase2_tests.rs"]
+mod tests;
 
 pub(super) fn get_watermark(
     claimed_watermark: i64,
